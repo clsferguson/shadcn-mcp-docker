@@ -1,7 +1,7 @@
 name: Build shadcn MCP images
 on:
   schedule:
-    - cron: '37 * * * *'
+    - cron: '37 */12 * * *'
   workflow_dispatch:
     inputs:
       publish:

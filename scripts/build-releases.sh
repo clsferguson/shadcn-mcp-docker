@@ -31,18 +31,68 @@ if [[ "$publish" != true ]]; then
 fi
 printf '%s' "$GHCR_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 unset GHCR_TOKEN
+# A missing manifest is expected for an unpublished version. Other registry
+# failures (auth, rate limiting, connectivity) must not be treated as missing.
+read_manifest() {
+  local ref="$1" dest="$2"
+  if docker manifest inspect "$ref" > "$dest" 2> "$tmp/manifest-error"; then
+    return 0
+  fi
+  if ! grep -Eiq 'unauthorized|denied|too many requests|rate.limit|timeout|429' "$tmp/manifest-error" &&
+     grep -Eiq 'manifest unknown|no such manifest' "$tmp/manifest-error"; then
+    return 1
+  fi
+  echo "::error::Registry lookup for $ref failed (not a confirmed missing manifest)" >&2
+  return 2
+}
+
+# Returns 3 only for a deterministic version mismatch. Invalid or unreadable
+# metadata is a hard failure, not a skipped release. JSON-quote output to
+# prevent upstream metadata from injecting workflow annotation lines.
+check_versions() {
+  python3 - "$1" "$2" <<'PYMETA'
+import json, pathlib, sys
+source, expected = pathlib.Path(sys.argv[1]), sys.argv[2]
+package = json.loads((source / "package.json").read_text())
+lock = json.loads((source / "package-lock.json").read_text())
+versions = [package["version"], lock["version"], lock["packages"][""]["version"]]
+if not all(isinstance(value, str) for value in versions):
+    raise ValueError("Invalid package version metadata")
+if any(value != expected for value in versions):
+    print("Expected " + expected + ", found " + json.dumps(versions, ensure_ascii=True)[:300])
+    sys.exit(3)
+PYMETA
+}
+
+newest=""
 for tag in "${tags[@]}"; do
   [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
   version="${tag#v}"
   target="$image:$version"
-  if [[ "$publish" == true ]] && docker manifest inspect "$target" >/dev/null 2>&1; then
-    echo "Already published: $target"
-    continue
+  if [[ "$publish" == true ]]; then
+    if read_manifest "$target" "$tmp/existing.json"; then
+      echo "Already published: $target"
+      newest="$version"
+      continue
+    else
+      rc=$?
+      if [[ "$rc" != 1 ]]; then exit "$rc"; fi
+    fi
   fi
   source_dir="$tmp/source-$version"
   git clone --depth 1 --single-branch --branch "$tag" "$upstream" "$source_dir"
   revision="$(git -C "$source_dir" rev-parse HEAD)"
-  test "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$source_dir/package.json")" = "$version"
+  if mismatch="$(check_versions "$source_dir" "$version")"; then
+    :
+  else
+    rc=$?
+    if [[ "$rc" == 3 && "$publish" == true ]]; then
+      echo "::warning::Skipping upstream $tag at $revision: $mismatch"
+      continue
+    fi
+    echo "::error::Upstream $tag metadata validation failed: $mismatch" >&2
+    exit "$rc"
+  fi
   docker build --pull --platform linux/amd64 \
     --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
     --label "org.opencontainers.image.revision=$revision" \
@@ -63,7 +113,14 @@ for tag in "${tags[@]}"; do
   docker rm -f "$smoke" >/dev/null
   smoke=""
   if [[ "$publish" == true ]]; then
-    if ! docker manifest inspect "$target" >/dev/null 2>&1; then docker push "$target"; fi
+    if read_manifest "$target" "$tmp/existing.json"; then
+      echo "Version appeared during build; keeping immutable existing image $target"
+    else
+      rc=$?
+      if [[ "$rc" != 1 ]]; then exit "$rc"; fi
+      docker push "$target"
+    fi
+    newest="$version"
   else
     echo "Test build: $target built and smoke-tested, not pushed"
   fi
@@ -73,12 +130,40 @@ if [[ "$publish" != true ]]; then
   echo "Test build: :latest not updated (publish=false)"
   exit 0
 fi
-newest="${tags[${#tags[@]}-1]#v}"
-docker manifest inspect "$image:$newest" > "$tmp/current.json"
-if ! docker manifest inspect "$image:latest" > "$tmp/latest.json" 2>/dev/null || ! cmp -s "$tmp/current.json" "$tmp/latest.json"; then
-  docker pull "$image:$newest"
-  docker tag "$image:$newest" "$image:latest"
-  docker push "$image:latest"
-else
-  echo "latest already points to $newest"
+# Promote the most recent successfully published or already-published valid
+# candidate, not simply the final upstream tag. An earlier successful push
+# may need promotion on a later run; never downgrade an existing latest.
+if [[ -z "$newest" ]]; then
+  echo "::warning::No eligible smoke-tested image to promote; latest is unchanged"
+  exit 0
 fi
+if ! read_manifest "$image:$newest" "$tmp/current.json"; then
+  echo "::error::Expected published candidate is unavailable: $image:$newest" >&2
+  exit 1
+fi
+if read_manifest "$image:latest" "$tmp/latest.json"; then
+  if cmp -s "$tmp/current.json" "$tmp/latest.json"; then
+    echo "latest already points to $newest"
+    exit 0
+  fi
+  docker pull "$image:latest"
+  latest_version="$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$image:latest")"
+  if [[ ! "$latest_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "::error::Cannot verify latest version; refusing to overwrite" >&2
+    exit 1
+  fi
+  if [[ "$newest" == "$latest_version" ]]; then
+    echo "::error::latest and immutable $newest differ; refusing an ambiguous replacement" >&2
+    exit 1
+  fi
+  if [[ "$(printf '%s\n' "$latest_version" "$newest" | sort -V | tail -n1)" == "$latest_version" ]]; then
+    echo "latest is newer ($latest_version); refusing downgrade to $newest"
+    exit 0
+  fi
+else
+  rc=$?
+  if [[ "$rc" != 1 ]]; then exit "$rc"; fi
+fi
+docker pull "$image:$newest"
+docker tag "$image:$newest" "$image:latest"
+docker push "$image:latest"

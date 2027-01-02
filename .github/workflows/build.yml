@@ -27,6 +27,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Test release-selection and publication policy (no Docker builds)
+        run: python3 -m unittest discover -s tests -v
       - name: Build and publish missing stable releases
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}

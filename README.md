@@ -4,7 +4,7 @@ Versioned Docker images of [Jpisnice/shadcn-ui-mcp-server](https://github.com/Jp
 
 This repository contains only the build/release automation and examples. The server itself, its tools, configuration and security model are upstream's; see the [upstream README](https://github.com/Jpisnice/shadcn-ui-mcp-server#readme) and its [HTTP transport guide](https://github.com/Jpisnice/shadcn-ui-mcp-server/blob/master/HTTP_TRANSPORT.md) for full details.
 
-- An hourly GitHub Actions workflow (plus manual dispatch) checks upstream release tags and builds any stable version not yet published, on GitHub-hosted `ubuntu-latest` runners.
+- A twice-daily GitHub Actions workflow (plus manual dispatch) checks upstream release tags and builds any stable version not yet published, on GitHub-hosted `ubuntu-latest` runners.
 - Every image is built from the exact upstream release tag using the upstream `Dockerfile`, and labelled with OCI `source`, `revision`, `version` and `url` provenance.
 - Before publishing, each image is smoke-tested in an isolated container: non-root UID check, package version check, `GET /health` (200), and MCP `initialize` + `tools/list`.
 - The workflow never deploys or restarts anything: it only publishes images.
@@ -14,7 +14,7 @@ This repository contains only the build/release automation and examples. The ser
 | Tag | Meaning |
 | --- | --- |
 | `ghcr.io/clsferguson/shadcn-mcp-docker:<version>` (e.g. `3.0.0`) | Immutable build of one upstream release. **Pin these.** |
-| `ghcr.io/clsferguson/shadcn-mcp-docker:latest` | Tracks the newest stable release; re-published by the workflow when a newer one appears. Convenient, but mutable. |
+| `ghcr.io/clsferguson/shadcn-mcp-docker:latest` | Tracks the newest successfully validated stable release; never downgraded by backfill. Convenient, but mutable. |
 
 The GHCR package is currently private — configure a registry credential for pulls until visibility is changed deliberately:
 
@@ -80,10 +80,10 @@ A generic Docker Compose deployment lives in [`docker-compose.example.yml`](dock
 
 ## Build automation
 
-- **Schedule:** hourly check of upstream releases (`37 * * * *`), GitHub-hosted `ubuntu-latest`, no self-hosted fallback.
-- **Manual:** *Actions → Build shadcn MCP images → Run workflow*. The optional `publish` input (default `true`) runs a test build that compiles and smoke-tests the newest release **without pushing** anything or touching `:latest`.
+- **Schedule:** check every 12 hours (`37 */12 * * *`), GitHub-hosted `ubuntu-latest`, no self-hosted fallback.
+- **Manual:** *Actions → Build shadcn MCP images → Run workflow*. Set `publish=false` to run a strict test build that compiles and smoke-tests the newest release **without pushing** anything or touching `:latest`.
 - **Scope:** one `GITHUB_TOKEN` with `contents: read` and `packages: write`; the job refuses to run outside `clsferguson/shadcn-mcp-docker`, so no fork-supplied code executes with the write token.
-- **Idempotence:** versions already present in GHCR are skipped, and `:latest` is re-pointed only when it differs from the newest release.
+- **Idempotence:** versions already present in GHCR are skipped. A tag whose package/lock versions disagree is visibly skipped during publishing backfill (never built or pushed), so later valid tags can still publish. A newest-only test fails on a mismatch. Registry, checkout, build and smoke errors remain hard failures; `:latest` advances only to a valid published version, never backwards.
 
 ## License
 
